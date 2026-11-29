@@ -1,0 +1,76 @@
+name: Windows RDP Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Session minutes (max 350)"
+        default: "60"
+
+jobs:
+  rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    steps:
+      - name: Enable RDP + random password
+        shell: pwsh
+        run: |
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          $U='ABCDEFGHJKLMNPQRSTUVWXYZ'; $L='abcdefghijkmnpqrstuvwxyz'; $D='23456789'; $S='#!@%'
+          $all = $U + $L + $D + $S
+          $chars = @($U[(Get-Random -Max $U.Length)], $L[(Get-Random -Max $L.Length)], $D[(Get-Random -Max $D.Length)], $S[(Get-Random -Max $S.Length)])
+          $chars += 1..12 | ForEach-Object { $all[(Get-Random -Max $all.Length)] }
+          $pw = -join ($chars | Sort-Object { Get-Random })
+          net user runneradmin $pw
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "RDP_PW=$pw" >> $env:GITHUB_ENV
+
+      - name: Chrome setup (bookmarks + Cookie-Editor)
+        shell: pwsh
+        run: |
+          $extId = 'hlkenndednhfkekhgcdicdfddnkalmdm'
+          $p = 'HKLM:\SOFTWARE\Policies\Google\Chrome'
+          New-Item $p -Force | Out-Null
+          $ext = @{ $extId = @{ installation_mode = 'force_installed'; update_url = 'https://clients2.google.com/service/update2/crx'; toolbar_pin = 'force_pinned' } } | ConvertTo-Json -Compress -Depth 5
+          Set-ItemProperty $p -Name ExtensionSettings -Value $ext
+          Set-ItemProperty $p -Name BookmarkBarEnabled -Value 1 -Type DWord
+
+          $dir = "$env:LOCALAPPDATA\Google\Chrome\User Data\Default"
+          New-Item $dir -ItemType Directory -Force | Out-Null
+          $bm = @{
+            version = 1
+            roots = @{
+              bookmark_bar = @{ id='1'; name='Bookmarks bar'; type='folder'; children=@(
+                @{ id='4'; name='Gmail';   type='url'; url='https://mail.google.com/' },
+                @{ id='5'; name='ChatGPT'; type='url'; url='https://chatgpt.com/' },
+                @{ id='6'; name='Claude';  type='url'; url='https://claude.ai/' }
+              )}
+              other  = @{ id='2'; name='Other bookmarks';  type='folder'; children=@() }
+              synced = @{ id='3'; name='Mobile bookmarks'; type='folder'; children=@() }
+            }
+          }
+          $bm | ConvertTo-Json -Depth 10 | Set-Content "$dir\Bookmarks" -Encoding utf8
+
+      - name: Install & start Tailscale
+        shell: pwsh
+        run: |
+          choco install tailscale -y --no-progress
+          $ts = "C:\Program Files\Tailscale\tailscale.exe"
+          & $ts up --authkey="$env:TS_AUTHKEY" --hostname="gh-windows" --unattended
+          Write-Host "========================================"
+          Write-Host "IP:       $(& $ts ip -4)"
+          Write-Host "User:     runneradmin"
+          Write-Host "Password: $env:RDP_PW"
+          Write-Host "========================================"
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+
+      - name: Keep alive
+        shell: pwsh
+        run: |
+          $end = (Get-Date).AddMinutes([int]"${{ github.event.inputs.minutes }}")
+          while ((Get-Date) -lt $end) {
+            Write-Host "Running... $([int]($end - (Get-Date)).TotalMinutes) min left"
+            Start-Sleep -Seconds 60
+          }
